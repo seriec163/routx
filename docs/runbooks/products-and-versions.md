@@ -115,3 +115,26 @@ Forkop, Podkop и Prokop не принимают версию, поэтому д
 `X-Tachyon-Local-Token` из `/var/run/tachyon/ipc.token`). Это поддерживает
 агент **1.5.59+**. Без него правки RoutX на Tachyon 2.x откатываются самим
 Tachyon и панель показывает `verify_mismatch`.
+
+### Панель не открывается из LAN (`failed to fetch`)
+
+Если Tachyon на роутере с панелью включает fake-IP, dnsmasq отдаёт LAN-клиентам
+адрес из `198.18.0.0/15` вместо публичного IP панели. Браузер открывает
+закешированную оболочку, но API-запросы к fake-IP падают с `failed to fetch`.
+Снаружи панель при этом работает, а `curl` с `--resolve` на реальный IP
+отвечает `200`.
+
+Проверка и исправление на роутере с панелью:
+
+```sh
+nslookup -type=A routx.duckdns.org 192.168.2.1   # 198.18.x.x = fake-IP
+uci add_list dhcp.@dnsmasq[0].address='/routx.duckdns.org/192.168.2.1'
+uci commit dhcp
+/etc/init.d/dnsmasq restart
+```
+
+После этого LAN-клиенты получают LAN-адрес панели, а внешние — публичный IP из
+DuckDNS. Не добавляйте домен в `local` через `uci add_list`: на FriendlyWrt
+dnsmasq падает с `error at line ...` и DNS на роутере перестаёт работать.
+Если браузер всё ещё показывает старую ошибку — жёсткое обновление
+(Ctrl+F5), чтобы сбросить service worker.
