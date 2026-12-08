@@ -174,26 +174,35 @@ function podkop_reload_check() {
 }
 
 function tachyon_is_v2() {
-	if (!util.file_exists("/etc/tachyon/tachyon.json"))
-		return false;
-	let res = run.run_product("tachyon", ["version"], 10);
-	if (res.ok && match(trim(res.stdout), /^tachyon\s+2\./) != null)
+	// 2.0.0-rc хранил конфигурацию в tachyon.json, начиная с 2.0.1 store
+	// переехал в tachyon.yaml. Наличие любого из файлов уже означает 2.x;
+	// версия — запасной признак, если store ещё не создан после установки.
+	if (util.file_exists("/etc/tachyon/tachyon.json") ||
+	    util.file_exists("/etc/tachyon/tachyon.yaml"))
 		return true;
-	return false;
-}
-
-function tachyon_v2_port() {
-	let data = util.json_parse(util.read_file("/etc/tachyon/tachyon.json", ""));
-	let raw = data != null && type(data.settings) == "object" ? data.settings.listen_port : null;
-	let port = util.as_int(raw, 1680);
-	if (port < 1 || port > 65535)
-		port = 1680;
-	return port;
+	let res = run.run_product("tachyon", ["version"], 10);
+	if (!res.ok)
+		return false;
+	let m = match(trim(res.stdout), /^tachyon\s+([0-9]+)\./);
+	return m != null && int(m[1]) >= 2;
 }
 
 function tachyon_v2_settings() {
 	let data = util.json_parse(util.read_file("/etc/tachyon/tachyon.json", ""));
-	return data != null && type(data.settings) == "object" ? data.settings : {};
+	if (data != null && type(data.settings) == "object")
+		return data.settings;
+	// 2.0.1+ не пишет tachyon.json: настройки читаем из UCI-проекции store.
+	let cursor = uci.cursor();
+	let settings = cursor.get_all("tachyon", "settings");
+	return type(settings) == "object" ? settings : {};
+}
+
+function tachyon_v2_port() {
+	let raw = tachyon_v2_settings().listen_port;
+	let port = util.as_int(raw, 1680);
+	if (port < 1 || port > 65535)
+		port = 1680;
+	return port;
 }
 
 function tachyon_v2_tokens() {
@@ -264,6 +273,276 @@ function tachyon_v2_apply() {
 			" [" + join(",", attempted) + "]"
 	};
 }
+
+// Tachyon 2.0.1+ держит store в tachyon.yaml. UCI-файл в этом режиме —
+// только проекция: `apply_unchecked` читает in-memory config_sections.json,
+// а не /etc/config/tachyon, поэтому правки через локальный uci cursor до
+// ядра не доходят. Пишем изменения в мост Tachyon через ubus (как LuCI).
+function tachyon_v2_yaml_active() {
+	return util.file_exists("/etc/tachyon/tachyon.yaml");
+}
+
+function tachyon_v2_rpc(id, method, args) {
+	return {
+		jsonrpc: "2.0",
+		id: id,
+		method: "call",
+		params: [ "00000000000000000000000000000000", "uci", method, args ]
+	};
+}
+
+function tachyon_v2_ubus(calls, timeout) {
+	let candidates = tachyon_v2_tokens();
+	push(candidates, { source: "no-token", value: "" });
+	let attempted = [];
+	let last = null;
+	for (let candidate in candidates) {
+		let headers = candidate.value == "" ? [] : [ "X-Tachyon-Local-Token: " + candidate.value ];
+		let res = http_client.post({
+			server: "http://127.0.0.1:" + tachyon_v2_port(),
+			verify_tls: false,
+			agent_token: ""
+		}, "/ubus", calls, {
+			timeout: util.as_int(timeout, 120),
+			unauthenticated: true,
+			headers: headers
+		});
+		last = res;
+		if (res.ok && type(res.json) == "array") {
+			let failed = null;
+			for (let item in res.json) {
+				let result = type(item) == "object" && type(item.result) == "array" ? item.result : null;
+				if (result == null || int(result[0]) != 0) {
+					failed = item;
+					break;
+				}
+			}
+			if (failed == null)
+				return { ok: true, json: res.json };
+			break;
+		}
+		push(attempted, candidate.source + ":" + res.status);
+		if (res.status != 401 && res.status != 403)
+			break;
+	}
+	let message = "";
+	if (last != null && last.json != null)
+		message = util.truncate_text(sprintf("%J", last.json), 400);
+	if (message == "" && last != null && last.body != "")
+		message = util.truncate_text(last.body, 400);
+	if (message == "")
+		message = last != null && last.stderr != "" ? last.stderr : "HTTP " + (last == null ? 0 : last.status);
+	return {
+		ok: false,
+		error: "tachyon_ubus_failed: " + message + " [" + join(",", attempted) + "]"
+	};
+}
+
+function tachyon_v2_snapshot() {
+	let res = tachyon_v2_ubus([ tachyon_v2_rpc(1, "get", { config: "tachyon" }) ], 30);
+	if (!res.ok || type(res.json) != "array" || length(res.json) == 0)
+		return null;
+	let item = res.json[0];
+	if (type(item) != "object" || type(item.result) != "array" ||
+	    int(item.result[0]) != 0 || type(item.result[1]) != "object")
+		return null;
+	let values = item.result[1].values;
+	return type(values) == "object" ? values : null;
+}
+
+function tachyon_uci_quote(value) {
+	return "'" + replace(util.as_string(value), "'", "'\\''") + "'";
+}
+
+// В YAML-режиме Tachyon не обновляет /etc/config/tachyon после ubus-commit,
+// поэтому агент сам переписывает UCI-проекцию из snapshot. Иначе панель
+// читает устаревший файл и не видит секции/опции, изменённые в Tachyon UI.
+function tachyon_v2_refresh_uci() {
+	let snap = tachyon_v2_snapshot();
+	if (snap == null)
+		return false;
+	let ordered = [];
+	for (let name in snap) {
+		let item = snap[name];
+		if (type(item) != "object")
+			continue;
+		push(ordered, {
+			name: name,
+			index: util.as_int(item[".index"], 1000000)
+		});
+	}
+	// Простая вставка по .index: ucode sort с компаратором есть не везде.
+	for (let i = 1; i < length(ordered); i++) {
+		let cur = ordered[i];
+		let j = i - 1;
+		while (j >= 0 && (ordered[j].index > cur.index ||
+		       (ordered[j].index == cur.index && ordered[j].name > cur.name))) {
+			ordered[j + 1] = ordered[j];
+			j--;
+		}
+		ordered[j + 1] = cur;
+	}
+	let lines = [];
+	for (let entry in ordered) {
+		let name = entry.name;
+		let item = snap[name];
+		let stype = util.as_string(item[".type"]);
+		if (stype == "")
+			stype = name;
+		let anonymous = item[".anonymous"] == true;
+		push(lines, "config " + stype + (anonymous ? "" : " " + tachyon_uci_quote(name)));
+		for (let key in item) {
+			if (key == "" || substr(key, 0, 1) == ".")
+				continue;
+			let value = item[key];
+			let kind = type(value);
+			if (kind == "array") {
+				for (let element in value)
+					push(lines, "\tlist " + key + " " + tachyon_uci_quote(element));
+			} else if (kind == "string" || kind == "int" || kind == "double" || kind == "bool") {
+				push(lines, "\toption " + key + " " + tachyon_uci_quote(value));
+			}
+		}
+		push(lines, "");
+	}
+	return util.write_atomic("/etc/config/tachyon", join("\n", lines), 0600);
+}
+
+let last_journal_error = "";
+
+function commit_error_text() {
+	let detail = last_journal_error;
+	last_journal_error = "";
+	return detail == "" ? "uci commit failed" : "uci commit failed: " + detail;
+}
+
+// Cursor, который пишет изменения и в локальный UCI (для чтения/диагностики),
+// и в ubus-мост Tachyon. Операции копятся до commit, затем уходят одним
+// batch-запросом: set/add/delete + commit (commit синхронизирует store и ядро).
+function tachyon_journal_cursor(real) {
+	let state = { order: [], sections: {} };
+
+	function entry(section) {
+		if (state.sections[section] == null) {
+			state.sections[section] = { type: null, added: false, exists: null, values: {} };
+			push(state.order, section);
+		}
+		return state.sections[section];
+	}
+
+	return {
+		get: function(config, section, option) {
+			return real.get(config, section, option);
+		},
+		get_all: function(config, section) {
+			return real.get_all(config, section);
+		},
+		set: function(config, section, option, value) {
+			if (value == null) {
+				let item = entry(section);
+				// Создание/замена секции: старые значения не должны
+				// просачиваться в новый объект.
+				item.type = option;
+				item.added = true;
+				item.exists = true;
+				item.values = {};
+				return real.set(config, section, option);
+			}
+			let item = entry(section);
+			if (item.exists == null)
+				item.exists = true;
+			item.values[option] = value;
+			return real.set(config, section, option, value);
+		},
+		delete: function(config, section, option) {
+			if (option == null) {
+				let item = entry(section);
+				item.exists = false;
+				item.values = {};
+				real.delete(config, section);
+				return true;
+			}
+			if (state.sections[section] != null && state.sections[section].exists === false)
+				return true;
+			let item = entry(section);
+			item.values[option] = null;
+			return real.delete(config, section, option);
+		},
+		commit: function(config) {
+			if (real.commit(config) == null)
+				return null;
+			last_journal_error = "";
+			let calls = [];
+			let id = 1;
+			for (let section in state.order) {
+				let item = state.sections[section];
+				if (item.exists === false && !item.added)
+					push(calls, tachyon_v2_rpc(id++, "delete", { config: "tachyon", section: section }));
+			}
+			for (let section in state.order) {
+				let item = state.sections[section];
+				if (item.exists === false)
+					continue;
+				if (item.added) {
+					let values = {};
+					for (let key in item.values) {
+						if (item.values[key] != null)
+							values[key] = item.values[key];
+					}
+					push(calls, tachyon_v2_rpc(id++, "add", {
+						config: "tachyon",
+						type: item.type,
+						name: section,
+						values: values
+					}));
+					continue;
+				}
+				let values = {};
+				let removed = [];
+				for (let key in item.values) {
+					if (item.values[key] == null)
+						push(removed, key);
+					else
+						values[key] = item.values[key];
+				}
+				if (length(values) > 0)
+					push(calls, tachyon_v2_rpc(id++, "set", {
+						config: "tachyon",
+						section: section,
+						values: values
+					}));
+				if (length(removed) > 0)
+					push(calls, tachyon_v2_rpc(id++, "delete", {
+						config: "tachyon",
+						section: section,
+						options: removed
+					}));
+			}
+			if (length(calls) > 0) {
+				push(calls, tachyon_v2_rpc(id++, "commit", { config: "tachyon" }));
+				let res = tachyon_v2_ubus(calls, 120);
+				if (!res.ok) {
+					last_journal_error = res.error;
+					return null;
+				}
+				tachyon_v2_refresh_uci();
+			}
+			state.order = [];
+			state.sections = {};
+			return true;
+		}
+	};
+}
+
+// Tachyon 2.0.1+ пишет в YAML, поэтому все изменяющие операции идут через
+// мост. Остальные продукты и Tachyon 2.0.0-rc продолжают работать с UCI.
+function open_cursor(product) {
+	let real = uci.cursor();
+	if (product == "tachyon" && tachyon_v2_yaml_active())
+		return tachyon_journal_cursor(real);
+	return real;
+}
+
 
 function reload(product) {
 	// Tachyon 2.x держит конфигурацию в своём store (/etc/tachyon/tachyon.json),
@@ -356,7 +635,7 @@ function apply_uci(product, items, base_state_hash, create_sections, local_lists
 			return { ok: false, error: "local_list_write_failed:" + path };
 	}
 
-	let cursor = uci.cursor();
+	let cursor = open_cursor(product);
 
 	// Не даём выключить последнее включённое правило: Prokop не сможет
 	// собрать конфигурацию. Сначала пользователь должен включить другое.
@@ -435,7 +714,7 @@ function apply_uci(product, items, base_state_hash, create_sections, local_lists
 	}
 
 	if (cursor.commit(product) == null)
-		return { ok: false, error: "uci commit failed" };
+		return { ok: false, error: commit_error_text() };
 	return { ok: true, applied: applied };
 }
 
@@ -478,6 +757,39 @@ function connection_mask(url) {
 		host = substr(host, at + 1);
 	let tail = length(text) > 4 ? substr(text, length(text) - 4) : "";
 	return { scheme: scheme, host: host, tail: tail };
+}
+
+// Tachyon 2.x не хранит section у outbound_source: принадлежность секции
+// задаётся через section.outbound_source_refs. Старые версии писали
+// option section, поэтому поддерживаем оба варианта.
+function tachyon_section_source_refs(all, section) {
+	let sect = all != null ? all[section] : null;
+	let refs = type(sect) == "object" ? sect.outbound_source_refs : null;
+	if (refs == null)
+		return [];
+	return type(refs) == "array" ? refs : [ refs ];
+}
+
+function tachyon_is_section_source(all, name, section) {
+	let item = all != null ? all[name] : null;
+	if (type(item) != "object")
+		return false;
+	if (util.as_string(item.section) == section)
+		return true;
+	for (let ref in tachyon_section_source_refs(all, section)) {
+		if (util.as_string(ref) == name)
+			return true;
+	}
+	return false;
+}
+
+function tachyon_source_url(item) {
+	if (type(item) != "object")
+		return "";
+	let urls = item.subscription_urls;
+	if (type(urls) == "array" && length(urls) > 0)
+		return util.as_string(urls[0]);
+	return util.as_string(item.url);
 }
 
 function list_connections(product, args) {
@@ -524,11 +836,11 @@ function list_connections(product, args) {
 			let sect = all[sname];
 			if (type(sect) != "object" || sect[".type"] != "outbound_source")
 				continue;
-			if (util.as_string(sect.section) != section)
+			if (!tachyon_is_section_source(all, sname, section))
 				continue;
 			if (lc(util.as_string(sect.source_type)) != "subscription")
 				continue;
-			let url = util.as_string(sect.url);
+			let url = tachyon_source_url(sect);
 			if (url == "")
 				continue;
 			let info = connection_mask(url);
@@ -732,7 +1044,7 @@ function manage_podkop_connection(section, action, kind, value, args) {
 		disabled = true;
 	}
 	if (cursor.commit("podkop") == null)
-		return { ok: false, error: "uci commit failed" };
+		return { ok: false, error: commit_error_text() };
 	return { ok: true, section: section, action: action, kind: kind, disabled: disabled };
 }
 
@@ -743,8 +1055,10 @@ function delete_section(product, args) {
 	if (match(section, SECTION_RE) == null)
 		return { ok: false, error: "invalid_section" };
 
-	let cursor = uci.cursor();
-	let sect = cursor.get_all(product, section);
+	let cursor = open_cursor(product);
+	let yaml_mode = product == "tachyon" && tachyon_v2_yaml_active();
+	let snapshot = yaml_mode ? tachyon_v2_snapshot() : null;
+	let sect = snapshot != null ? snapshot[section] : cursor.get_all(product, section);
 	if (type(sect) != "object" || sect[".type"] != "section")
 		return { ok: false, error: "section_missing" };
 	let force = args.force == true;
@@ -768,22 +1082,55 @@ function delete_section(product, args) {
 	// Дочерние объекты (подписки, outbound_source, section_interface и т.п.)
 	// без force удалять нельзя. С force удаляем вместе с секцией.
 	let removed_children = 0;
-	let all = cursor.get_all(product);
+	let all = snapshot != null ? snapshot : cursor.get_all(product);
+	let children = {};
 	if (type(all) == "object") {
 		for (let name in all) {
 			let item = all[name];
 			if (type(item) != "object" || name == section)
 				continue;
-			if (util.as_string(item.section) == section) {
-				if (!force)
-					return { ok: false, error: "section_has_children" };
-				cursor.delete(product, name);
-				removed_children++;
+			if (util.as_string(item.section) == section)
+				children[name] = true;
+		}
+		// Tachyon 2.x не хранит section у outbound_source: связь только через
+		// section.outbound_source_refs. Удаляем источник, если на него не
+		// ссылается другая секция.
+		let refs = sect.outbound_source_refs;
+		if (refs != null) {
+			if (type(refs) != "array")
+				refs = [ refs ];
+			for (let ref in refs) {
+				let name = util.as_string(ref);
+				if (name == "" || all[name] == null)
+					continue;
+				let used_elsewhere = false;
+				for (let other in all) {
+					if (other == section)
+						continue;
+					let item = all[other];
+					if (type(item) != "object" || item.outbound_source_refs == null)
+						continue;
+					let other_refs = item.outbound_source_refs;
+					if (type(other_refs) != "array")
+						other_refs = [ other_refs ];
+					for (let other_ref in other_refs) {
+						if (util.as_string(other_ref) == name)
+							used_elsewhere = true;
+					}
+				}
+				if (!used_elsewhere)
+					children[name] = true;
 			}
 		}
 	}
-	if (force && removed_children > 0 && cursor.commit(product) == null)
-		return { ok: false, error: "uci commit failed" };
+	for (let name in children) {
+		if (!force)
+			return { ok: false, error: "section_has_children" };
+		cursor.delete(product, name);
+		removed_children++;
+	}
+	if (force && removed_children > 0 && !yaml_mode && cursor.commit(product) == null)
+		return { ok: false, error: commit_error_text() };
 
 	if (product == "tachyon") {
 		// Tachyon 2.x: секция живёт в UCI-проекции store, поэтому удаляем её
@@ -792,7 +1139,7 @@ function delete_section(product, args) {
 		if (tachyon_is_v2()) {
 			cursor.delete(product, section);
 			if (cursor.commit(product) == null)
-				return { ok: false, error: "uci commit failed" };
+				return { ok: false, error: commit_error_text() };
 			let res = reload(product);
 			if (!res.ok)
 				return res;
@@ -817,7 +1164,7 @@ function delete_section(product, args) {
 
 	cursor.delete(product, section);
 	if (cursor.commit(product) == null)
-		return { ok: false, error: "uci commit failed" };
+		return { ok: false, error: commit_error_text() };
 	let reload_res = reload(product);
 	if (!reload_res.ok)
 		return { ok: false, error: reload_res.error };
@@ -850,7 +1197,7 @@ function manage_connection(product, args) {
 	if (product == "podkop")
 		return manage_podkop_connection(section, action, kind, value, args);
 
-	let cursor = uci.cursor();
+	let cursor = open_cursor(product);
 	if (cursor.get(product, section) != "section")
 		return { ok: false, error: "section_missing" };
 
@@ -873,13 +1220,14 @@ function manage_connection(product, args) {
 		} else if (product == "tachyon" && source_type == "outbound_source") {
 			if (lc(util.as_string(cursor.get(product, name, "source_type"))) != "subscription")
 				return { ok: false, error: "subscription_missing" };
-			if (util.as_string(cursor.get(product, name, "section")) != section)
+			let all_now = tachyon_v2_yaml_active() ? tachyon_v2_snapshot() : null;
+			if (all_now == null)
+				all_now = cursor.get_all(product);
+			if (!tachyon_is_section_source(all_now, name, section))
 				return { ok: false, error: "subscription_section_mismatch" };
 			if (action == "delete") {
 				cursor.delete(product, name);
-				let refs = cursor.get(product, section, "outbound_source_refs");
-				if (type(refs) != "array")
-					refs = refs == null ? [] : [ refs ];
+				let refs = tachyon_section_source_refs(all_now, section);
 				let keep = [];
 				for (let ref in refs) {
 					let ref_value = util.as_string(ref);
@@ -890,14 +1238,13 @@ function manage_connection(product, args) {
 				if (length(keep) > 0)
 					cursor.set(product, section, "outbound_source_refs", keep);
 			} else {
-				cursor.set(product, name, "url", value);
+				cursor.set(product, name, "subscription_urls", [ value ]);
+				cursor.delete(product, name, "url");
 				cursor.set(product, name, "enabled", "1");
 				cursor.delete(product, name, "user_agent");
 				cursor.delete(product, name, "hwid");
 				cursor.delete(product, name, "tag");
-				let refs = cursor.get(product, section, "outbound_source_refs");
-				if (type(refs) != "array")
-					refs = refs == null ? [] : [ refs ];
+				let refs = tachyon_section_source_refs(all_now, section);
 				let refs_next = [];
 				for (let ref in refs) {
 					let ref_value = util.as_string(ref);
@@ -955,7 +1302,7 @@ function manage_connection(product, args) {
 			    util.as_string(sect.section) == section)
 				subscriptions++;
 			if (product == "tachyon" && type(sect) == "object" && sect[".type"] == "outbound_source" &&
-			    util.as_string(sect.section) == section)
+			    tachyon_is_section_source(all, sname, section))
 				subscriptions++;
 		}
 		let links = cursor.get(product, section, "selector_proxy_links");
@@ -971,7 +1318,7 @@ function manage_connection(product, args) {
 	}
 
 	if (cursor.commit(product) == null)
-		return { ok: false, error: "uci commit failed" };
+		return { ok: false, error: commit_error_text() };
 	if (product == "tachyon" && action == "replace" && kind == "subscription")
 		run.run_product("tachyon", [ "subscription_update_if_due" ], 180);
 	return { ok: true, section: section, action: action, kind: kind, disabled: disabled };
@@ -1267,7 +1614,7 @@ function set_podkop_outbound(product, args) {
 	cursor.delete("podkop", section, "urltest_proxy_links");
 	if (cursor.commit("podkop") == null) {
 		snaps.snapshot_restore("podkop", snap.external_id, "local");
-		return { ok: false, error: "uci commit failed" };
+		return { ok: false, error: commit_error_text() };
 	}
 
 	let res = reload("podkop");
@@ -1356,7 +1703,7 @@ function apply_podkop_connections(section, links, args) {
 	save_link_state(link_state);
 
 	if (cursor.commit("podkop") == null)
-		return { ok: false, error: "uci commit failed" };
+		return { ok: false, error: commit_error_text() };
 	return {
 		ok: true, section: section, links: length(merged), subscriptions: 0,
 		created: exists == null ? 1 : 0, mode: mode, skipped_links: skipped_links
@@ -1366,7 +1713,7 @@ function apply_podkop_connections(section, links, args) {
 function cleanup_json_outbounds(product) {
 	if (product != "forkop" && product != "tachyon")
 		return { ok: true, removed: 0 };
-	let cursor = uci.cursor();
+	let cursor = open_cursor(product);
 	let all = cursor.get_all(product);
 	if (type(all) != "object")
 		return { ok: true, removed: 0 };
@@ -1423,7 +1770,7 @@ function restore_section_options(product, args) {
 	if (match(section, SECTION_RE) == null)
 		return { ok: false, error: "invalid_section" };
 	let options = type(args.options) == "object" ? args.options : {};
-	let cursor = uci.cursor();
+	let cursor = open_cursor(product);
 	if (cursor.get(product, section) == null)
 		cursor.set(product, section, "section");
 	let restored = [];
@@ -1478,7 +1825,7 @@ function restore_section_options(product, args) {
 		cursor.set(product, section, "action", util.as_string(args.action) != "" ? util.as_string(args.action) : "connection");
 	}
 	if (cursor.commit(product) == null)
-		return { ok: false, error: "uci commit failed" };
+		return { ok: false, error: commit_error_text() };
 	let reload_res = reload(product);
 	if (!reload_res.ok)
 		return { ok: false, error: reload_res.error };
@@ -1575,19 +1922,22 @@ function capture_product_config(from, to) {
 					subscription_count++;
 				}
 			}
-			if (child[".type"] != "outbound_source" || util.as_string(child.section) != section)
+			if (child[".type"] != "outbound_source" || !tachyon_is_section_source(all, other, section))
 				continue;
 			let source_type = lc(util.as_string(child.source_type));
 			if (source_type == "subscription") {
-				if (util.as_string(child.url) != "") {
+				let child_url = tachyon_source_url(child);
+				if (child_url != "") {
 					let sub_options = {};
 					for (let option in child) {
-						if (option == "" || substr(option, 0, 1) == "." || option == "url" || option == "section" || option == "name" || option == "source_type")
+						if (option == "" || substr(option, 0, 1) == "." || option == "url" ||
+						    option == "subscription_urls" || option == "section" ||
+						    option == "name" || option == "source_type")
 							continue;
 						sub_options[option] = child[option];
 					}
 					push(item.subscriptions, {
-						url: util.as_string(child.url),
+						url: child_url,
 						label: util.as_string(child.name),
 						options: sub_options
 					});
@@ -1619,7 +1969,7 @@ function apply_product_config(to) {
 		return { ok: true, applied: 0, subscriptions: 0, links: 0, skipped: true };
 	if (!util.file_exists("/etc/config/" + to))
 		util.write_atomic("/etc/config/" + to, "\n", 0600);
-	let cursor = uci.cursor();
+	let cursor = open_cursor(to);
 	let applied = 0;
 	let subscriptions = 0;
 	let links = 0;
@@ -1745,7 +2095,7 @@ function apply_product_config(to) {
 		applied++;
 	}
 	if (cursor.commit(to) == null)
-		return { ok: false, error: "uci commit failed" };
+		return { ok: false, error: commit_error_text() };
 	let reload_res = reload(to);
 	if (!reload_res.ok)
 		push(warnings, "reload:" + reload_res.error);
@@ -1803,7 +2153,7 @@ function tachyon_community_list(value) {
 }
 
 function migrate_tachyon_lists() {
-	let cursor = uci.cursor();
+	let cursor = open_cursor("tachyon");
 	let all = cursor.get_all("tachyon");
 	if (type(all) != "object")
 		return { ok: true, changed: 0 };
@@ -1839,7 +2189,7 @@ function migrate_tachyon_lists() {
 	}
 	if (changed > 0) {
 		if (cursor.commit("tachyon") == null)
-			return { ok: false, error: "uci commit failed" };
+			return { ok: false, error: commit_error_text() };
 		let reload_res = reload("tachyon");
 		if (!reload_res.ok)
 			return { ok: false, error: reload_res.error };
@@ -1854,7 +2204,7 @@ function apply_tachyon_subscription(section, subscriptions, args) {
 	if (type(sub) != "object" || util.as_string(sub.url) == "")
 		return { ok: false, error: "invalid_subscription" };
 	stage = "cursor";
-	let cursor = uci.cursor();
+	let cursor = open_cursor("tachyon");
 	if (cursor.get("tachyon", section) == null)
 		cursor.set("tachyon", section, "section");
 	stage = "get_all";
@@ -1946,7 +2296,7 @@ function apply_tachyon_subscription(section, subscriptions, args) {
 	cursor.set("tachyon", section, "action", "connection");
 	stage = "commit";
 	if (cursor.commit("tachyon") == null)
-		return { ok: false, error: "uci commit failed" };
+		return { ok: false, error: commit_error_text() };
 	stage = "reload";
 	let reload_res = reload("tachyon");
 	if (!reload_res.ok)
@@ -1960,7 +2310,7 @@ function apply_tachyon_subscription(section, subscriptions, args) {
 function migrate_legacy_tachyon_subscriptions() {
 	let stage = "init";
 	try {
-		let cursor = uci.cursor();
+		let cursor = open_cursor("tachyon");
 		let all = cursor.get_all("tachyon");
 		if (type(all) != "object")
 			return { ok: true, migrated: 0 };
@@ -2025,7 +2375,7 @@ function migrate_legacy_tachyon_subscriptions() {
 		}
 		stage = "commit";
 		if (cursor.commit("tachyon") == null)
-			return { ok: false, error: "uci commit failed" };
+			return { ok: false, error: commit_error_text() };
 		stage = "reload";
 		let reload_res = reload("tachyon");
 		if (!reload_res.ok)
@@ -2080,7 +2430,7 @@ function apply_connections(product, args) {
 		}
 	}
 
-	let cursor = uci.cursor();
+	let cursor = open_cursor(product);
 	stage = "tachyon_branch";
 	if (product == "tachyon" && length(subscriptions) > 0)
 		return apply_tachyon_subscription(section, subscriptions, args);
@@ -2207,7 +2557,7 @@ function apply_connections(product, args) {
 	cursor.set(product, section, "enabled", enabled ? "1" : "0");
 
 	if (cursor.commit(product) == null)
-		return { ok: false, error: "uci commit failed" };
+		return { ok: false, error: commit_error_text() };
 
 	let managed = [];
 	for (let value in links)

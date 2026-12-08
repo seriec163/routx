@@ -107,14 +107,23 @@ Forkop, Podkop и Prokop не принимают версию, поэтому д
 
 ### Tachyon 2.x
 
-Начиная с `2.0.0-rc.1` Tachyon хранит конфигурацию в собственном store
-(`/etc/tachyon/tachyon.json`), а `/etc/config/tachyon` — только проекция.
-Поэтому RoutX не вызывает `tachyon reload` напрямую: он пишет UCI и
-импортирует его через локальный мост Tachyon
-`POST /cgi-bin/luci/admin/uci/apply_unchecked` (заголовок
-`X-Tachyon-Local-Token` из `/var/run/tachyon/ipc.token`). Это поддерживает
-агент **1.5.59+**. Без него правки RoutX на Tachyon 2.x откатываются самим
-Tachyon и панель показывает `verify_mismatch`.
+Начиная с `2.0.0-rc.1` Tachyon хранит конфигурацию в собственном store,
+а `/etc/config/tachyon` — только проекция.
+
+* `2.0.0-rc.*` — store в `/etc/tachyon/tachyon.json`; RoutX импортирует UCI
+  через `POST /cgi-bin/luci/admin/uci/apply_unchecked` (заголовок
+  `X-Tachyon-Local-Token` из `/var/run/tachyon/ipc.token`).
+* `2.0.1+` — store переехал в `/etc/tachyon/tachyon.yaml`,
+  `/etc/config/tachyon` больше не читается при apply. RoutX пишет изменения
+  через локальный ubus-мост Tachyon (`POST /ubus`, объект `uci`:
+  `add`/`set`/`delete` + `commit`) и после commit переписывает UCI-проекцию
+  из snapshot, чтобы панель видела актуальные секции.
+
+Оба режима поддерживает агент **1.5.63+** (для rc-версий достаточно
+1.5.59+). Без него правки RoutX на Tachyon 2.x откатываются самим Tachyon,
+а панель показывает `verify_mismatch` или пустой список подключений:
+в 2.0.1+ подписки хранятся в `outbound_source` и связаны с секцией через
+`outbound_source_refs`, а не через option `section`.
 
 ### Панель не открывается из LAN (`failed to fetch`)
 
