@@ -1841,6 +1841,7 @@ export function RouterDetailPage({ id }: { id: string }) {
           componentLog={componentLog}
           onCheck={() => void runComponentCheck()}
           onUpdate={(component) => void updateTachyonComponent(component)}
+          onOpenVersions={() => void openProductManager()}
         />
       ) : null}
 

@@ -27,6 +27,7 @@ export function UpdatesTab(props: {
   componentLog: string;
   onCheck: () => void;
   onUpdate: (component: 'tachyon' | 'tachyon-core') => void;
+  onOpenVersions: () => void;
 }) {
   const { router, online, componentCheckBusy, componentUpdating } = props;
   return (
@@ -42,6 +43,10 @@ export function UpdatesTab(props: {
           </InfoBanner>
         ) : (
           <>
+            <InfoBanner>
+              Стабильную версию или release candidate Tachyon выбирайте в
+              «Сменить продукт»: там же доступен откат на предыдущую версию.
+            </InfoBanner>
             {!versionAtLeast(router.agent_version, '1.5.47') ? (
               <InfoBanner tone="warn">
                 Агент {router.agent_version ?? 'неизвестной версии'} не умеет управлять
@@ -131,18 +136,28 @@ export function UpdatesTab(props: {
                     </a>
                   ) : null}
                   <div className="row" style={{ marginTop: 10 }}>
-                    <Button
-                      size="sm"
-                      onClick={() => props.onUpdate(item.id)}
-                      busy={busy}
-                      disabled={!canUpdate}
-                    >
-                      {busy
-                        ? 'Обновляем…'
-                        : info?.status === 'latest'
-                          ? 'Переустановить'
-                          : 'Обновить'}
-                    </Button>
+                    {item.id === 'tachyon' ? (
+                      <Button
+                        size="sm"
+                        onClick={props.onOpenVersions}
+                        disabled={!online || componentUpdating !== null}
+                      >
+                        Выбрать версию
+                      </Button>
+                    ) : (
+                      <Button
+                        size="sm"
+                        onClick={() => props.onUpdate(item.id)}
+                        busy={busy}
+                        disabled={!canUpdate}
+                      >
+                        {busy
+                          ? 'Обновляем…'
+                          : info?.status === 'latest'
+                            ? 'Переустановить'
+                            : 'Обновить'}
+                      </Button>
+                    )}
                   </div>
                 </div>
               );
