@@ -26,7 +26,9 @@ ENV RC_BUILD_SHA=$RC_BUILD_SHA
 WORKDIR /app
 
 # pg_dump/pg_restore нужны для экспорта и переноса базы из панели.
-RUN apk add --no-cache postgresql16-client
+# postgresql17-client совместим с сервером PostgreSQL 16; 16-client
+# удалён из актуального Alpine-репозитория.
+RUN apk add --no-cache postgresql17-client
 
 RUN addgroup -S rc && adduser -S rc -G rc \
     && mkdir -p /app/data \
