@@ -238,4 +238,4 @@ function get(cfg, path, options) {
 	return request(cfg, "GET", path, null, options);
 }
 
-return { HTTP_DIR, curl_quote, request, post, get };
+return { HTTP_DIR, curl_quote, resolve_option, server_host, request, post, get };

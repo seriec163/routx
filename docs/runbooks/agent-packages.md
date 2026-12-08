@@ -336,6 +336,20 @@ routx-agent status
   store и стирает правки), а импортирует UCI через локальный мост
   `POST /cgi-bin/luci/admin/uci/apply_unchecked` с токеном
   `/var/run/tachyon/ipc.token`.
+- **1.5.63+** — Tachyon `2.0.1+` с YAML-store (`/etc/tachyon/tachyon.yaml`):
+  агент пишет изменения через ubus (`uci add/set/delete` + `commit`) и
+  переписывает UCI-проекцию из snapshot; подписки читаются по
+  `outbound_source_refs`.
+- **1.5.64+** — self-update скачивает пакет через `curl --resolve` с
+  публичным IP панели, поэтому fake-IP Tachyon/Podkop больше не ломает
+  обновление агента.
+
+Для агентов **<= 1.5.63** на роутерах с fake-IP первый переход на 1.5.64
+может не пройти: старый self-update ещё не умеет `--resolve`. Одноразовый
+bootstrap: положить `routx-agent.apk` и `routx-agent.sha256` в `/www/agent/`
+на хосте панели (их отдаёт uhttpd по `http://<public-ip>/agent/...`), затем
+поставить `agent_update` с payload `{"bootstrap_url":"http://<public-ip>"}`.
+После установки 1.5.64 каталог `/www/agent` можно удалить.
 
 ## Частые ошибки установки
 

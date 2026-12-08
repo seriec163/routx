@@ -7,6 +7,7 @@
 const fs = require("fs");
 const util = require("jn_util");
 const run = require("jn_run");
+const http_client = require("jn_http");
 
 const UPDATE_DIR = "/tmp/routx-agent-update";
 const MAX_PACKAGE_BYTES = "20971520";
@@ -26,10 +27,19 @@ function package_kind() {
 }
 
 function download(url, target, seconds) {
-	let result = run.run([
-		"curl", "-q", "-fsSL", "--max-time", "" + seconds,
-		"--max-filesize", MAX_PACKAGE_BYTES, "-o", target, url
-	], seconds + 10);
+	let args = [
+		"curl", "-q", "-fsSL", "--connect-timeout", "10", "--max-time", "" + seconds,
+		"--max-filesize", MAX_PACKAGE_BYTES, "-o", target
+	];
+	// Как и обычный HTTP-клиент агента, обходим fake-IP Tachyon/Podkop:
+	// резолвим домен панели через публичный DNS и передаём curl --resolve.
+	let resolve = http_client.resolve_option({ server: url });
+	if (resolve != "") {
+		push(args, "--resolve");
+		push(args, resolve);
+	}
+	push(args, url);
+	let result = run.run(args, seconds + 10);
 	if (!result.ok)
 		return result.timed_out ? "timeout" : run.error_text(result);
 	return "";

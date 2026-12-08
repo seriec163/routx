@@ -23,7 +23,11 @@ function componentLabel(component: string): string {
 export async function agentUpdate(ctx: HandlerContext, job: JobRow): Promise<Json> {
   const routerId = requireRouter(job);
   const before = await agentVersionOf(ctx, routerId);
-  const base = ctx.publicUrl.replace(/\/+$/, '');
+  // Агенты <= 1.5.63 скачивают пакет обычным curl без --resolve и на
+  // Tachyon/Podkop с fake-IP попадают в 198.18.x.x. Для одноразового
+  // bootstrap разрешаем явный base_url из payload (например, http://<public-ip>).
+  const bootstrap = asString(job.payload.bootstrap_url) ?? '';
+  const base = (bootstrap || ctx.publicUrl).replace(/\/+$/, '');
   const raw = await runCommand(
     ctx,
     job,
