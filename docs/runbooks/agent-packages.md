@@ -346,10 +346,29 @@ routx-agent status
 
 Для агентов **<= 1.5.63** на роутерах с fake-IP первый переход на 1.5.64
 может не пройти: старый self-update ещё не умеет `--resolve`. Одноразовый
-bootstrap: положить `routx-agent.apk` и `routx-agent.sha256` в `/www/agent/`
-на хосте панели (их отдаёт uhttpd по `http://<public-ip>/agent/...`), затем
-поставить `agent_update` с payload `{"bootstrap_url":"http://<public-ip>"}`.
-После установки 1.5.64 каталог `/www/agent` можно удалить.
+bootstrap:
+
+```sh
+mkdir -p /www/agent-root/agent
+cp routx-agent.apk routx-agent.sha256 routx-agent.version /www/agent-root/agent/
+# отдельный uhttpd на свободном порту; -f и nohup, чтобы пережить ssh-сессию
+nohup /usr/sbin/uhttpd -f -h /www/agent-root -p 0.0.0.0:8088 -N 10 -n 10 \
+  >/tmp/uhttpd8088.log 2>&1 &
+
+# проброс WAN:8088 -> 192.168.2.1:8088
+uci set firewall.routx_agent_bootstrap=redirect
+uci set firewall.routx_agent_bootstrap.target='DNAT'
+uci set firewall.routx_agent_bootstrap.src='wan'
+uci set firewall.routx_agent_bootstrap.src_dport='8088'
+uci set firewall.routx_agent_bootstrap.dest_ip='192.168.2.1'
+uci set firewall.routx_agent_bootstrap.dest_port='8088'
+uci set firewall.routx_agent_bootstrap.proto='tcp'
+uci commit firewall && /etc/init.d/firewall reload
+```
+
+Затем поставить `agent_update` с payload
+`{"bootstrap_url":"http://<public-ip>:8088"}`. После установки 1.5.64
+удалить redirect, остановить uhttpd и убрать `/www/agent-root`.
 
 ## Частые ошибки установки
 
