@@ -48,6 +48,32 @@ function check_one(component) {
 			error: util.as_string(payload.message) || "проверка не удалась"
 		};
 	}
+	// Tachyon 2.x запускает check_update как фоновую задачу и сразу отдаёт
+	// phase=starting без latest_version. Дожидаемся completed, иначе панель
+	// показывает карточку без версии и без кнопки обновления.
+	let job_id = util.as_string(payload.job_id);
+	if (job_id != "" && payload.completed !== true) {
+		let deadline = util.now_epoch() + 90;
+		while (util.now_epoch() < deadline) {
+			sleep(1000);
+			let st = call([ "component_action_status", job_id ], 30);
+			let next = result_payload(st);
+			if (next == null)
+				break;
+			payload = next;
+			if (payload.completed === true || payload.running === false)
+				break;
+			if (payload.success === false)
+				break;
+		}
+	}
+	if (payload.success === false) {
+		return {
+			ok: false,
+			component: component,
+			error: util.as_string(payload.message) || "проверка не удалась"
+		};
+	}
 	// В Tachyon 1.7.x ядро ещё называется sing_box. Для панели это тот же
 	// компонент tachyon-core, поэтому приводим имя к единому виду.
 	payload.component = component;
