@@ -125,6 +125,39 @@ Forkop, Podkop и Prokop не принимают версию, поэтому д
 в 2.0.1+ подписки хранятся в `outbound_source` и связаны с секцией через
 `outbound_source_refs`, а не через option `section`.
 
+### Агент не может подключиться: `certificate is not correctly signed`
+
+Если Caddy остался в режиме `tls internal` (в `.env` нет `RC_TLS_MODE` или
+развёрнутый `docker-compose.yml` не передаёт его в контейнер caddy), он
+отдаёт самоподписанный сертификат. Браузеры и агенты его не доверяют:
+
+```text
+curl: (60) mbedTLS: The certificate is not correctly signed by the trusted CA
+```
+
+Проверка:
+
+```sh
+openssl s_client -connect 127.0.0.1:443 -servername "$RC_DOMAIN" </dev/null |
+  openssl x509 -noout -issuer -dates
+```
+
+В `.env` должен быть публичный режим, а в `docker-compose.yml` — проброс
+переменной в caddy:
+
+```dotenv
+RC_TLS_MODE=admin@example.com
+```
+
+```yaml
+environment:
+  RC_DOMAIN: ${RC_DOMAIN:-localhost}
+  RC_TLS_MODE: ${RC_TLS_MODE:-internal}
+```
+
+После `docker compose up -d --force-recreate caddy` issuer должен быть
+`Let's Encrypt`, а не `Caddy Local Authority`.
+
 ### Панель не открывается из LAN (`failed to fetch`)
 
 Если Tachyon на роутере с панелью включает fake-IP, dnsmasq отдаёт LAN-клиентам
