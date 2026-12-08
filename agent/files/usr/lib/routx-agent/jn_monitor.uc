@@ -84,21 +84,40 @@ function pick_group(proxies, sections) {
 	if (type(proxies) != "object")
 		return "";
 	let fallback = "";
+	let balancer = "";
 	for (let tag, proxy in proxies) {
 		if (!is_group(proxy))
 			continue;
 		// Forkop 2.x называет группу секции её label; старые версии — <section>-out.
 		if (sections[tag] === true)
 			return tag;
-		if (length(tag) <= 4 || substr(tag, length(tag) - 4) != "-out")
+		if (length(tag) > 4 && substr(tag, length(tag) - 4) == "-out") {
+			let section = substr(tag, 0, length(tag) - 4);
+			if (sections[section] === true)
+				return tag;
+			if (fallback == "")
+				fallback = tag;
 			continue;
-		let section = substr(tag, 0, length(tag) - 4);
-		if (sections[section] === true)
-			return tag;
-		if (fallback == "")
-			fallback = tag;
+		}
+		// Tachyon 2.x: sel-<section> (все серверы) и bal-<section>-<id>.
+		if (substr(tag, 0, 4) == "sel-") {
+			let section = substr(tag, 4);
+			if (sections[section] === true)
+				return tag;
+			continue;
+		}
+		if (substr(tag, 0, 4) == "bal-") {
+			let rest = substr(tag, 4);
+			for (let section in sections) {
+				if (rest == section || substr(rest, 0, length(section) + 1) == section + "-") {
+					if (balancer == "")
+						balancer = tag;
+					break;
+				}
+			}
+		}
 	}
-	return fallback;
+	return balancer != "" ? balancer : fallback;
 }
 
 function measured(value) {
@@ -176,6 +195,24 @@ function group_display(product, group) {
 		}
 	}
 	let name = group;
+	// Tachyon 2.x: sel-<section>, bal-<section>-<id>.
+	for (let prefix in [ "sel-", "bal-" ]) {
+		if (substr(group, 0, length(prefix)) == prefix) {
+			let rest = substr(group, length(prefix));
+			for (let sname in all) {
+				let sect = all[sname];
+				if (type(sect) != "object" || sect[".type"] != "section")
+					continue;
+				let secname = util.as_string(sect[".name"]);
+				if (secname == "")
+					secname = sname;
+				if (rest != secname && substr(rest, 0, length(secname) + 1) != secname + "-")
+					continue;
+				let label = util.as_string(sect.label);
+				return label != "" ? label : secname;
+			}
+		}
+	}
 	let dash = rindex(group, "-");
 	if (dash > 0) {
 		let candidate = substr(group, 0, dash);

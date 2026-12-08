@@ -1347,11 +1347,26 @@ function read_proxies(product) {
 	return res.value.proxies;
 }
 
-function proxy_group_tag(product, section) {
+function proxy_group_tag(product, section, proxies) {
 	if (product_api.is_forkop_v2(product)) {
 		let cursor = uci.cursor();
 		let label = trim(util.as_string(cursor.get(product, section, "label")));
 		return label != "" ? label : section;
+	}
+	if (product == "tachyon" && type(proxies) == "object") {
+		// Tachyon 2.x: пользовательская группа называется sel-<section>,
+		// внутри неё выбран bal-<section>-<id>.
+		let sel = "sel-" + section;
+		if (type(proxies[sel]) == "object")
+			return sel;
+		let prefix = "bal-" + section + "-";
+		for (let tag, info in proxies) {
+			if (substr(tag, 0, length(prefix)) != prefix || type(info) != "object")
+				continue;
+			let kind = lc(util.as_string(info.type));
+			if (kind == "selector" || kind == "urltest" || kind == "fallback")
+				return tag;
+		}
 	}
 	return section + "-out";
 }
@@ -1384,7 +1399,7 @@ function subscription_links(product, section, proxies, existing, subscriptions) 
 	let links = [];
 	if ((!product_api.is_forkop_v2(product) && product != "tachyon") || type(proxies) != "object" || length(subscriptions) == 0)
 		return links;
-	let group_tag = proxy_group_tag(product, section);
+	let group_tag = proxy_group_tag(product, section, proxies);
 	let group = proxies[group_tag];
 	if (type(group) != "object")
 		return links;
@@ -1454,12 +1469,7 @@ function enrich_links(product, section, links, proxies) {
 		else
 			mode = "url";
 	}
-	let group_tag = section + "-out";
-	if (product_api.is_forkop_v2(product)) {
-		let cursor = uci.cursor();
-		let label = trim(util.as_string(cursor.get(product, section, "label")));
-		group_tag = label != "" ? label : section;
-	}
+	let group_tag = proxy_group_tag(product, section, proxies);
 	let group = proxies[group_tag];
 	for (let i = 0; i < length(links); i++) {
 		let link = links[i];
