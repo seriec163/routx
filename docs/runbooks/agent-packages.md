@@ -350,6 +350,11 @@ routx-agent status
   `check_update` (`component_action_status`) и возвращает `current_version` /
   `latest_version`; без этого вкладка «Обновления» показывала пустые карточки
   и не предлагала Tachyon 2.0.1.
+- **1.5.67+** — если на Tachyon 2.0.1+ отсутствует `/etc/config/tachyon`
+  (например, после переустановки), агент восстанавливает UCI-проекцию из
+  snapshot при старте и перед чтением состояния. Без этого `read_state` /
+  `read_rules` возвращали пустой `managed`, а diff/apply падал с
+  `backup_failed`.
 
 Для агентов **<= 1.5.63** на роутерах с fake-IP первый переход на 1.5.64
 может не пройти: старый self-update ещё не умеет `--resolve`. Одноразовый

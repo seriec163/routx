@@ -1,6 +1,6 @@
 {
   "name": "routx",
-  "version": "2.2.10",
+  "version": "2.2.11",
   "private": true,
   "license": "Apache-2.0",
   "description": "Централизованное управление VPN и прокси на роутерах OpenWrt: Tachyon, Forkop, Prokop, Podkop",

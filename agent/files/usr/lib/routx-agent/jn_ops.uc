@@ -360,8 +360,7 @@ function tachyon_uci_quote(value) {
 function tachyon_v2_refresh_uci() {
 	let snap = tachyon_v2_snapshot();
 	if (snap == null)
-		return false;
-	let ordered = [];
+		return false;	let ordered = [];
 	for (let name in snap) {
 		let item = snap[name];
 		if (type(item) != "object")
@@ -406,6 +405,20 @@ function tachyon_v2_refresh_uci() {
 		push(lines, "");
 	}
 	return util.write_atomic("/etc/config/tachyon", join("\n", lines), 0600);
+}
+
+// Tachyon 2.0.1+ может не держать /etc/config/tachyon вовсе (например,
+// после переустановки). Агент читает состояние из UCI, поэтому при
+// отсутствии/пустом файле восстанавливаем проекцию из snapshot.
+function ensure_tachyon_uci() {
+	if (!tachyon_v2_yaml_active())
+		return { ok: true, skipped: true };
+	let path = "/etc/config/tachyon";
+	if (util.file_exists(path) && length(trim(util.read_file(path, ""))) > 0)
+		return { ok: true, refreshed: false };
+	if (!tachyon_v2_refresh_uci())
+		return { ok: false, error: "tachyon_uci_refresh_failed" };
+	return { ok: true, refreshed: true };
 }
 
 let last_journal_error = "";
@@ -2589,4 +2602,4 @@ function apply_connections(product, args) {
 	}
 }
 
-return { precheck, verify, service_action, reload, apply_uci, apply_connections, cleanup_json_outbounds, restore_section_options, capture_product_config, apply_product_config, list_connections, manage_connection, delete_section, set_podkop_outbound, select_proxy, read_rules, migrate_legacy_tachyon_subscriptions, migrate_tachyon_lists };
+return { precheck, verify, service_action, reload, apply_uci, apply_connections, cleanup_json_outbounds, restore_section_options, capture_product_config, apply_product_config, list_connections, manage_connection, delete_section, set_podkop_outbound, select_proxy, read_rules, ensure_tachyon_uci, migrate_legacy_tachyon_subscriptions, migrate_tachyon_lists };

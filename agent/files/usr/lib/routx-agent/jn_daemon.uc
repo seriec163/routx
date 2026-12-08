@@ -28,6 +28,11 @@ function handle_command(cmd) {
 	if (product == "unknown" && op != "product_switch")
 		return { status: "failed", error: { code: "product_unknown", message: "Продукт не определён" } };
 
+	// На Tachyon 2.0.1+ UCI-проекции может не быть: без неё read_state,
+	// read_rules и diff возвращают пустую конфигурацию.
+	if (product == "tachyon")
+		ops.ensure_tachyon_uci();
+
 	try {
 		if (op == "read_state") {
 			let r = uci_state.build_read_state(product);
@@ -514,6 +519,9 @@ function run() {
 	// subscription_url. Tachyon понимает только outbound_source, поэтому
 	// переносим подписку, иначе прокси-группа не создаётся.
 	if (product == "tachyon") {
+		let ensured = ops.ensure_tachyon_uci();
+		if (!ensured.ok)
+			warn("tachyon uci refresh: " + util.as_string(ensured.error) + "\n");
 		let migrated = ops.migrate_legacy_tachyon_subscriptions();
 		if (!migrated.ok)
 			warn("tachyon legacy subscription migration: " + util.as_string(migrated.error) + "\n");
